@@ -12,6 +12,7 @@
   <nav><a href="/" class="active">Home</a><a href="/train">Train</a><a href="/test">Test</a><a href="/parameters">Parameters</a></nav>
 </header>
 <main>
+  {% for p in problems %}<div class="msg error">{{ p }}</div>{% endfor %}
   <div class="card">
     <h2>Assistant Professor applicant screening</h2>
     <p class="muted">Train a weighted Random Forest model on past applicant decisions, then use it to get a

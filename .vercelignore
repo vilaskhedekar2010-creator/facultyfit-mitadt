@@ -1,0 +1,14 @@
+# Never upload local environments, local state or secrets to Vercel.
+venv/
+venv312/
+.venv/
+condaenv/
+__pycache__/
+*.pyc
+faculty_model.pkl
+faculty_model.json
+.admin_password.json
+.secret_key
+.env
+.env.*
+*.tmp

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{public/**,test_api.py,README.md,venv/**,venv312/**,.venv/**,condaenv/**,**/__pycache__/**,faculty_model.pkl,faculty_model.json,.admin_password.json,.secret_key,.env*}"
+    }
+  }
+}

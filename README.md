@@ -21,9 +21,10 @@ blocked until it is retrained.
 
 ### Admin password
 
-The first visit to `/parameters` asks you to create the admin password. If it is forgotten,
-stop the app, open `parameters.json`, set `"admin_password_hash": null`, and start the app
-again. You will be asked to create a new password.
+Locally, the first visit to `/parameters` asks you to create the admin password. It is stored
+hashed in `.admin_password.json` (git-ignored, never in `parameters.json`). If it is forgotten,
+stop the app, delete `.admin_password.json`, and start the app again. On Vercel the first
+password comes from the `ADMIN_PASSWORD` environment variable (see below).
 
 ## Run (Windows, PowerShell)
 
@@ -90,3 +91,23 @@ python test_api.py
 ```
 
 Runs the API through Flask's test client (uses a temporary model file).
+
+## Deploy to Vercel
+
+The app runs unchanged locally (state in local files) and on Vercel (state in Upstash Redis,
+secrets in environment variables). Vercel's file system is read-only, so the app never writes
+files there.
+
+| Setting | Where | Purpose |
+|---|---|---|
+| Upstash Redis (adds `KV_REST_API_URL`, `KV_REST_API_TOKEN`) | Vercel > Project > Storage | Stores parameters, campus profile, password hash and the trained model |
+| `SECRET_KEY` | Environment Variables (Sensitive) | Signs the admin login cookie; long random value |
+| `ADMIN_PASSWORD` | Environment Variables (Sensitive) | First admin password. After it is changed in the app, the stored (hashed) one is used |
+| `STORAGE_PREFIX` (optional) | Environment Variables | Key prefix in Redis, default `facultyfit:` |
+
+- An empty Redis store starts with the parameters in the committed `parameters.json` (which
+  holds no secrets).
+- Forgot the admin password on Vercel: in the Upstash data browser delete the key
+  `facultyfit:admin`; `ADMIN_PASSWORD` works again.
+- Static files are in `public/static` (served by Vercel's CDN; Flask serves them locally).
+- Bundle: about 200 MB unpacked (limit 500 MB); pandas is not used.

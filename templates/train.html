@@ -241,8 +241,8 @@ let prevRows = [];
 async function refreshModelStatus() {
   const status = document.getElementById("modelStatus");
   try {
-    const res = await fetch("/api/model");
-    const d = await res.json();
+    const d = await getJSON("/api/model");
+    if (!d.ok) { status.textContent = "Could not check the model status: " + d.error; return; }
     prevRows = (d.exists && d.training_rows) || [];
     btnClearModel.hidden = !d.exists;
     btnLoadPrev.hidden = !prevRows.length;

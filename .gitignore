@@ -1,13 +1,20 @@
-Set-Content .gitignore -Encoding ascii -Value @"
+# Local Python environments
 venv/
 venv312/
 .venv/
 condaenv/
 __pycache__/
 *.pyc
-faculty_model.pkl
+
+# Local app state and secrets (on Vercel these live in Upstash Redis / environment variables)
 *.pkl
+faculty_model.json
+.admin_password.json
 .secret_key
 .env
+.env.*
+*.tmp
+
+# Vercel CLI link folder and editor settings
+.vercel/
 .vscode/
-"@

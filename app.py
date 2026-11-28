@@ -3,12 +3,20 @@
 Recommendation only. Final decision rests with the HR panel.
 
 The parameters (features) and their weights are configured at run time by an admin on the
-Parameters page and stored in parameters.json. Protected attributes (gender, age, religion,
-caste, marital status and similar) are refused as parameter names.
+Parameters page. Protected attributes (gender, age, religion, caste, marital status and
+similar) are refused as parameter names.
+
+State (parameters, admin password hash, trained model) lives in storage.py: local files when
+run locally, Upstash Redis on Vercel. Secrets come from environment variables on Vercel:
+  SECRET_KEY      signs the admin login cookie (required on Vercel)
+  ADMIN_PASSWORD  initial admin password (required on Vercel until a password is changed in the app)
 """
 import copy
+import csv
 import functools
 import hashlib
+import hmac
+import html
 import io
 import json
 import math
@@ -16,20 +24,22 @@ import os
 import random
 import re
 import secrets
-import tempfile
+import uuid
 from datetime import datetime
 
 import joblib
-import pandas as pd
+import numpy as np
 from flask import Flask, jsonify, render_template, request, send_file, session
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from forest import WeightedForest
+from storage import LocalStore, StorageError, make_store, on_vercel
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "faculty_model.pkl")
-CONFIG_PATH = os.path.join(BASE_DIR, "parameters.json")
-SECRET_PATH = os.path.join(BASE_DIR, ".secret_key")
+SEED_CONFIG_PATH = os.path.join(BASE_DIR, "parameters.json")   # committed parameters (no secrets)
+SECRET_PATH = os.path.join(BASE_DIR, ".secret_key")            # local development only
+STORE = make_store(BASE_DIR)
 
 TARGET = "Suitable"
 MIN_TRAIN_ROWS = 10
@@ -62,7 +72,22 @@ PROTECTED_WORDS = {
 }
 
 
+SECRET_KEY_MISSING = ("The SECRET_KEY environment variable is not set for this Vercel deployment, so admin "
+                      "logins cannot work. Add SECRET_KEY (a long random value) in Vercel > Project > "
+                      "Settings > Environment Variables, then redeploy.")
+SECRET_KEY_OK = True
+
+
 def _secret_key():
+    """SECRET_KEY env var; locally falls back to a generated .secret_key file (git-ignored)."""
+    global SECRET_KEY_OK
+    key = os.environ.get("SECRET_KEY", "").strip()
+    if key:
+        return key
+    if on_vercel():
+        # Each serverless instance would get a different key, so logins would randomly fail.
+        SECRET_KEY_OK = False
+        return secrets.token_hex(32)
     try:
         with open(SECRET_PATH, encoding="utf-8") as f:
             key = f.read().strip()
@@ -79,9 +104,12 @@ def _secret_key():
     return key
 
 
-app = Flask(__name__)
+# Static files live in public/static: Vercel serves public/** from its CDN, Flask serves it locally.
+app = Flask(__name__, static_folder="public/static", static_url_path="/static")
 app.secret_key = _secret_key()
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = on_vercel()     # HTTPS only on Vercel
 
 
 class ValidationError(Exception):
@@ -94,30 +122,103 @@ def _norm(text):
 
 
 # ---------------------------------------------------------------------------
-# Parameter configuration (parameters.json)
+# Stored state: parameter configuration and admin password
 # ---------------------------------------------------------------------------
-def load_config():
-    cfg = {}
+def _get_json(key):
+    raw = STORE.get(key)
+    if raw is None:
+        return None
     try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        app.logger.warning("Stored '%s' is not valid JSON; ignoring it.", key)
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _put_json(key, value):
+    STORE.put(key, json.dumps(value, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
+def _read_seed_config():
+    """The committed parameters.json, used to start a new remote store with the same parameters."""
+    try:
+        with open(SEED_CONFIG_PATH, encoding="utf-8") as f:
             cfg = json.load(f)
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError) as e:
-        print(f"WARNING: could not read {CONFIG_PATH} ({e}); using default parameters.")
-    if not isinstance(cfg, dict):
-        cfg = {}
+        return cfg if isinstance(cfg, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def load_config():
+    cfg = _get_json("config")
+    from_store = cfg is not None
+    if cfg is None and not isinstance(STORE, LocalStore):
+        cfg = _read_seed_config()
+    cfg = dict(cfg or {})
+    legacy_hash = cfg.pop("admin_password_hash", None)
+    if legacy_hash and from_store and isinstance(STORE, LocalStore):
+        # Older versions kept the hash inside parameters.json; move it to its own git-ignored file.
+        if not _admin_record():
+            _put_json("admin", {"password_hash": legacy_hash})
+        save_config(cfg)
+    # A hash found in a seed file is never trusted.
     if not isinstance(cfg.get("parameters"), list) or not cfg["parameters"]:
         cfg["parameters"] = copy.deepcopy(DEFAULT_PARAMETERS)
-    cfg.setdefault("admin_password_hash", None)
     return cfg
 
 
 def save_config(cfg):
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CONFIG_PATH), suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, CONFIG_PATH)
+    cfg = {k: v for k, v in cfg.items() if k != "admin_password_hash"}
+    _put_json("config", cfg)
+
+
+def _admin_record():
+    return _get_json("admin") or {}
+
+
+def env_admin_password():
+    return os.environ.get("ADMIN_PASSWORD") or None
+
+
+def admin_password_set():
+    return bool(_admin_record().get("password_hash") or env_admin_password())
+
+
+def verify_admin_password(password):
+    if not isinstance(password, str):
+        return False
+    stored = _admin_record().get("password_hash")
+    if stored:                                   # a password changed in the app wins
+        return check_password_hash(stored, password)
+    initial = env_admin_password()
+    if initial:
+        return hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8"))
+    return False
+
+
+def set_admin_password(password):
+    _put_json("admin", {"password_hash": generate_password_hash(password),
+                        "changed_at": datetime.now().isoformat(timespec="seconds")})
+
+
+def setup_problems():
+    """Deployment settings that are missing, shown to the admin in plain words."""
+    problems = []
+    if not SECRET_KEY_OK:
+        problems.append(SECRET_KEY_MISSING)
+    if STORE.name == "not configured":
+        problems.append("Persistent storage is not set up: training, parameter changes and password changes "
+                        "cannot be saved. In the Vercel dashboard add Upstash Redis to this project "
+                        "(Storage tab > Upstash for Redis > Connect), then redeploy.")
+    if on_vercel():
+        try:
+            if not admin_password_set():
+                problems.append("No admin password: set the ADMIN_PASSWORD environment variable in Vercel "
+                                "> Project > Settings > Environment Variables, then redeploy.")
+        except StorageError:
+            pass
+    return problems
 
 
 def get_parameters():
@@ -337,8 +438,11 @@ def _cell_value(value, key, row_no, pmap):
         return str(value).strip()
     if isinstance(value, bool):
         return int(value)
-    if not isinstance(value, str):
+    if isinstance(value, (int, float)):
         return float(value)
+    if not isinstance(value, str):      # e.g. a date or time cell
+        raise ValidationError(f"Excel row {row_no}: '{header_of(key, pmap)}' contains '{value}', "
+                              "which is not a number or one of the allowed choices.")
     value = value.strip()
     n = _norm(value)
     p = pmap.get(key)
@@ -364,6 +468,7 @@ def _cell_value(value, key, row_no, pmap):
 
 
 def _read_table(file_storage):
+    """Returns (headers, [(sheet_row_number, [cell values]), ...]) for the first sheet / the CSV."""
     filename = (file_storage.filename or "").lower()
     data = file_storage.read()
     if not data:
@@ -371,30 +476,44 @@ def _read_table(file_storage):
     if filename.endswith(".xls"):
         raise ValidationError("Old .xls files are not supported. In Excel use File > Save As > Excel Workbook (.xlsx) or CSV.")
     if filename.endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
         try:
-            return pd.read_excel(io.BytesIO(data), sheet_name=0, dtype=object, engine="openpyxl")
+            wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            rows = [(i, list(r)) for i, r in enumerate(wb.worksheets[0].iter_rows(values_only=True), start=1)]
+            wb.close()
         except Exception as e:
             raise ValidationError(f"Could not read the Excel file: {e}")
-    if filename.endswith(".csv"):
+    elif filename.endswith(".csv"):
+        text = None
         for enc in ("utf-8-sig", "cp1252"):
             try:
-                return pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, encoding=enc)
+                text = data.decode(enc)
+                break
             except UnicodeDecodeError:
                 continue
-            except Exception as e:
-                raise ValidationError(f"Could not read the CSV file: {e}")
-        raise ValidationError("Could not read the CSV file's text encoding. Save it as 'CSV UTF-8'.")
-    raise ValidationError("Please upload an Excel (.xlsx) or CSV (.csv) file.")
+        if text is None:
+            raise ValidationError("Could not read the CSV file's text encoding. Save it as 'CSV UTF-8'.")
+        try:
+            rows = [(i, r) for i, r in enumerate(csv.reader(io.StringIO(text, newline="")), start=1)]
+        except csv.Error as e:
+            raise ValidationError(f"Could not read the CSV file: {e}")
+    else:
+        raise ValidationError("Please upload an Excel (.xlsx) or CSV (.csv) file.")
+    if not rows:
+        raise ValidationError("The file has no header row.")
+    headers = ["" if h is None else str(h).strip() for h in rows[0][1]]
+    return headers, rows[1:]
 
 
 def parse_upload(file_storage, kind, params):
-    df = _read_table(file_storage)
+    headers, data_rows = _read_table(file_storage)
     pmap = {p["key"]: p for p in params}
 
-    # Match columns by header text (ignoring case, spaces and punctuation).
+    # Match columns by header text (ignoring case, spaces and punctuation); values are column indexes.
     by_norm = {}
-    for c in df.columns:
-        by_norm.setdefault(_norm(c), c)
+    for idx, c in enumerate(headers):
+        if _norm(c):
+            by_norm.setdefault(_norm(c), idx)
     colmap = {}
     for key in template_columns(kind, params):
         aliases = HEADER_ALIASES.get(key) or [_norm(pmap[key]["label"]), _norm(key)]
@@ -410,9 +529,8 @@ def parse_upload(file_storage, kind, params):
                               "(download a new one if the parameters were changed).")
 
     rows = []
-    for pos, (_, rec) in enumerate(df.iterrows()):
-        excel_row = pos + 2  # row 1 is the header
-        raw = {k: rec[colmap[k]] for k in colmap}
+    for excel_row, values in data_rows:
+        raw = {k: (values[i] if i < len(values) else None) for k, i in colmap.items()}
         if all(_is_blank(v) for v in raw.values()):
             continue  # skip completely empty lines
         row = {k: _cell_value(v, k, excel_row, pmap) for k, v in raw.items()}
@@ -719,27 +837,75 @@ def generate_samples(params, n, kind, campus, seed=None):
 # ---------------------------------------------------------------------------
 # Model helpers
 # ---------------------------------------------------------------------------
-def model_exists():
-    return os.path.exists(MODEL_PATH)
+# The model is stored as two items: "model_meta" (small JSON: status, accuracy, training rows)
+# and "model" (compressed joblib bytes). Pages only need the metadata; predictions load the
+# model once per server instance and cache it by version.
+MODEL_META_FIELDS = ("version", "params", "signature", "n_rows", "train_accuracy", "importance",
+                     "training_rows", "trained_at")
+_model_cache = {"version": None, "bundle": None}
 
 
-def _load_bundle():
+def _bundle_from_bytes(raw):
     try:
-        return joblib.load(MODEL_PATH)
+        bundle = joblib.load(io.BytesIO(raw))
     except Exception:
         return None
+    return bundle if isinstance(bundle, dict) else None
+
+
+def load_model_meta():
+    meta = _get_json("model_meta")
+    if meta is None and isinstance(STORE, LocalStore):
+        # Models saved by older versions locally have no separate metadata file.
+        raw = STORE.get("model")
+        if raw is not None:
+            bundle = _bundle_from_bytes(raw)
+            if bundle is None:
+                return {"unreadable": True}
+            meta = {k: bundle.get(k) for k in MODEL_META_FIELDS}
+            meta["version"] = "legacy"
+            if not isinstance(bundle.get("model"), WeightedForest):
+                meta["signature"] = None          # pre-weights model: always out of date
+    return meta
+
+
+def load_model_bundle(meta):
+    version = meta.get("version")
+    if version and _model_cache["version"] == version:
+        return _model_cache["bundle"]
+    raw = STORE.get("model")
+    bundle = _bundle_from_bytes(raw) if raw is not None else None
+    if bundle is None or not isinstance(bundle.get("model"), WeightedForest):
+        return None
+    _model_cache.update(version=version, bundle=bundle)
+    return bundle
+
+
+def save_model(bundle):
+    buf = io.BytesIO()
+    joblib.dump(bundle, buf, compress=3)
+    STORE.put("model", buf.getvalue())                       # model first, then the metadata
+    _put_json("model_meta", {k: bundle.get(k) for k in MODEL_META_FIELDS})
+    _model_cache.update(version=bundle["version"], bundle=bundle)
+    return len(buf.getvalue())
+
+
+def clear_model():
+    STORE.delete("model_meta")
+    STORE.delete("model")
+    _model_cache.update(version=None, bundle=None)
 
 
 def model_state():
-    """Returns (bundle_or_None, status) where status is 'none', 'unreadable', 'stale' or 'ok'."""
-    if not model_exists():
+    """Returns (meta_or_None, status) where status is 'none', 'unreadable', 'stale' or 'ok'."""
+    meta = load_model_meta()
+    if meta is None:
         return None, "none"
-    bundle = _load_bundle()
-    if not isinstance(bundle, dict) or not isinstance(bundle.get("model"), WeightedForest):
-        return bundle if isinstance(bundle, dict) else None, "unreadable" if bundle is None else "stale"
-    if bundle.get("signature") != signature(active_parameters()):
-        return bundle, "stale"
-    return bundle, "ok"
+    if meta.get("unreadable"):
+        return None, "unreadable"
+    if meta.get("signature") != signature(active_parameters()):
+        return meta, "stale"
+    return meta, "ok"
 
 
 STALE_MSG = ("The parameters or weights were changed after the model was trained, "
@@ -753,6 +919,8 @@ def error(msg, code=400):
 def admin_required(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        if not SECRET_KEY_OK:
+            return error(SECRET_KEY_MISSING, 503)
         if not session.get("admin"):
             return error("Admin login required.", 401)
         return fn(*args, **kwargs)
@@ -760,17 +928,52 @@ def admin_required(fn):
 
 
 # ---------------------------------------------------------------------------
+# Errors: API routes always answer with JSON {"ok": false, "error": "..."}
+# ---------------------------------------------------------------------------
+def _wants_json():
+    return request.path.startswith(("/api/", "/template/"))
+
+
+def _error_page(message, code):
+    body = (f"<!doctype html><meta charset='utf-8'><title>Error</title>"
+            f"<body style='font-family:Segoe UI,Arial,sans-serif;max-width:720px;margin:40px auto;padding:0 16px'>"
+            f"<h2>Something went wrong</h2><p>{html.escape(message)}</p><p><a href='/'>Back to Home</a></p></body>")
+    return body, code, {"Content-Type": "text/html; charset=utf-8"}
+
+
+@app.errorhandler(StorageError)
+def handle_storage_error(e):
+    app.logger.error("Storage error on %s: %s", request.path, e)
+    return error(str(e), 503) if _wants_json() else _error_page(str(e), 503)
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(e):
+    if not _wants_json():
+        return e
+    messages = {404: "Not found.", 405: "Method not allowed for this address."}
+    return error(messages.get(e.code, e.description or e.name), e.code or 500)
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(e):
+    app.logger.exception("Unhandled error on %s", request.path)   # full traceback in the server log
+    msg = f"Unexpected server error ({type(e).__name__}: {e}). Details are in the server log."
+    return error(msg, 500) if _wants_json() else _error_page(msg, 500)
+
+
+# ---------------------------------------------------------------------------
 # Pages
 # ---------------------------------------------------------------------------
 @app.route("/")
 def home():
-    bundle, status = model_state()
+    meta, status = model_state()
     info = None
-    if bundle and status in ("ok", "stale"):
-        info = {"rows": bundle.get("n_rows"), "accuracy": bundle.get("train_accuracy", 0),
-                "trained_at": bundle.get("trained_at")}
+    if meta and status in ("ok", "stale"):
+        info = {"rows": meta.get("n_rows"), "accuracy": meta.get("train_accuracy") or 0,
+                "trained_at": meta.get("trained_at")}
     active = active_parameters()
-    return render_template("index.html", status=status, info=info,
+    return render_template("index.html", status=status, info=info, problems=setup_problems(),
                            n_params=len(active), param_labels=[p["label"] for p in active])
 
 
@@ -855,8 +1058,9 @@ def api_admin_campus():
 
 @app.route("/api/admin/status", methods=["GET"])
 def api_admin_status():
-    return jsonify({"ok": True, "password_set": bool(load_config().get("admin_password_hash")),
-                    "logged_in": bool(session.get("admin"))})
+    return jsonify({"ok": True, "password_set": admin_password_set(),
+                    "logged_in": bool(SECRET_KEY_OK and session.get("admin")),
+                    "storage": STORE.name, "problems": setup_problems()})
 
 
 def _password_from(payload, field="password"):
@@ -870,27 +1074,32 @@ def _password_from(payload, field="password"):
 
 @app.route("/api/admin/setup", methods=["POST"])
 def api_admin_setup():
-    cfg = load_config()
-    if cfg.get("admin_password_hash"):
+    if not SECRET_KEY_OK:
+        return error(SECRET_KEY_MISSING, 503)
+    if admin_password_set():
         return error("An admin password is already set. Log in instead.", 409)
+    if on_vercel():
+        # A public site must not let the first visitor choose the admin password.
+        return error("On Vercel the first admin password comes from the ADMIN_PASSWORD environment variable. "
+                     "Set it in Vercel > Project > Settings > Environment Variables, then redeploy.", 403)
     try:
         pw = _password_from(request.get_json(silent=True))
     except ValidationError as e:
         return error(str(e))
-    cfg["admin_password_hash"] = generate_password_hash(pw)
-    save_config(cfg)
+    set_admin_password(pw)
     session["admin"] = True
     return jsonify({"ok": True})
 
 
 @app.route("/api/admin/login", methods=["POST"])
 def api_admin_login():
-    cfg = load_config()
-    if not cfg.get("admin_password_hash"):
+    if not SECRET_KEY_OK:
+        return error(SECRET_KEY_MISSING, 503)
+    if not admin_password_set():
         return error("No admin password set yet.", 409)
     payload = request.get_json(silent=True) or {}
     pw = payload.get("password") if isinstance(payload, dict) else None
-    if not isinstance(pw, str) or not check_password_hash(cfg["admin_password_hash"], pw):
+    if not verify_admin_password(pw):
         return error("Wrong password.", 401)
     session["admin"] = True
     return jsonify({"ok": True})
@@ -905,17 +1114,15 @@ def api_admin_logout():
 @app.route("/api/admin/password", methods=["POST"])
 @admin_required
 def api_admin_password():
-    cfg = load_config()
     payload = request.get_json(silent=True) or {}
     current = payload.get("current") if isinstance(payload, dict) else None
-    if not isinstance(current, str) or not check_password_hash(cfg["admin_password_hash"], current):
+    if not verify_admin_password(current):
         return error("Current password is wrong.", 401)
     try:
         pw = _password_from(payload, "new")
     except ValidationError as e:
         return error(str(e))
-    cfg["admin_password_hash"] = generate_password_hash(pw)
-    save_config(cfg)
+    set_admin_password(pw)          # stored hashed; from now on it replaces ADMIN_PASSWORD
     return jsonify({"ok": True})
 
 
@@ -982,12 +1189,12 @@ def api_train():
     except ValidationError as e:
         return error(str(e))
 
-    df = pd.DataFrame(records)
-    if df[TARGET].nunique() < 2:
+    if len({r[TARGET] for r in records}) < 2:
         return error("Training data must contain both classes: at least one Suitable and one Not Suitable row.")
 
     keys = [p["key"] for p in params]
-    X, y = df[keys].to_numpy(dtype=float), df[TARGET].to_numpy()
+    X = np.array([[r[k] for k in keys] for r in records], dtype=float)
+    y = np.array([r[TARGET] for r in records], dtype=int)
     model = WeightedForest().fit(X, y, [p["weight"] for p in params])
     acc = model.score(X, y)
     shares = weight_shares(params)
@@ -997,14 +1204,15 @@ def api_train():
           "trees_pct": round(float(model.usage_[i]) * 100, 1)} for i, p in enumerate(params)],
         key=lambda d: -d["importance_pct"])
 
-    joblib.dump({
-        "model": model, "params": copy.deepcopy(params), "signature": signature(params),
-        "n_rows": len(df), "train_accuracy": acc, "importance": importance, "training_rows": records,
+    save_model({
+        "version": uuid.uuid4().hex, "model": model, "params": copy.deepcopy(params),
+        "signature": signature(params), "n_rows": len(records), "train_accuracy": acc,
+        "importance": importance, "training_rows": records,
         "trained_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
-    }, MODEL_PATH)
+    })
     return jsonify({
         "ok": True,
-        "rows": len(df),
+        "rows": len(records),
         "suitable": int(y.sum()),
         "not_suitable": int(len(y) - y.sum()),
         "train_accuracy": round(acc * 100, 1),
@@ -1015,42 +1223,41 @@ def api_train():
 @app.route("/api/model", methods=["GET"])
 def api_model_info():
     """Status of the saved model, plus the rows it was trained on (for editing and retraining)."""
-    bundle, status = model_state()
+    meta, status = model_state()
     if status == "none":
         return jsonify({"ok": True, "exists": False, "status": status})
-    if not bundle:
+    if not meta:
         return jsonify({"ok": True, "exists": True, "readable": False, "status": status})
     return jsonify({
         "ok": True, "exists": True, "readable": True, "status": status,
-        "rows": bundle.get("n_rows"),
-        "train_accuracy": round(float(bundle.get("train_accuracy", 0)) * 100, 1),
-        "trained_at": bundle.get("trained_at"),
-        "training_rows": bundle.get("training_rows") or [],
-        "importance": bundle.get("importance") if status == "ok" else None,
+        "rows": meta.get("n_rows"),
+        "train_accuracy": round(float(meta.get("train_accuracy") or 0) * 100, 1),
+        "trained_at": meta.get("trained_at"),
+        "training_rows": meta.get("training_rows") or [],
+        "importance": meta.get("importance") if status == "ok" else None,
     })
 
 
 @app.route("/api/model/clear", methods=["POST"])
 def api_model_clear():
     """Delete the saved model so it can be retrained from scratch."""
-    if not model_exists():
+    meta, status = model_state()
+    if status == "none":
         return jsonify({"ok": True, "cleared": False, "message": "There was no trained model to clear."})
-    try:
-        os.remove(MODEL_PATH)
-    except OSError as e:
-        return error(f"Could not delete faculty_model.pkl: {e}", 500)
+    clear_model()
     return jsonify({"ok": True, "cleared": True, "message": "Trained model cleared."})
 
 
 @app.route("/api/predict", methods=["POST"])
 def api_predict():
-    bundle, status = model_state()
+    meta, status = model_state()
     if status == "none":
         return error("No trained model found. Please train the model on the Train page first.")
-    if status == "unreadable":
-        return error("Saved model could not be loaded. Please retrain.", 500)
     if status == "stale":
         return error(STALE_MSG)
+    bundle = load_model_bundle(meta) if meta else None
+    if bundle is None:
+        return error("The saved model could not be loaded. Please train the model again on the Train page.", 500)
     params = bundle["params"]
     try:
         rows = get_rows(request.get_json(silent=True))
@@ -1073,7 +1280,7 @@ def api_predict():
     except ValidationError as e:
         return error(str(e))
 
-    X = pd.DataFrame(records)[[p["key"] for p in params]].to_numpy(dtype=float)
+    X = np.array([[r[p["key"]] for p in params] for r in records], dtype=float)
     proba = bundle["model"].predict_proba(X)[:, 1]
 
     results, correct, labelled = [], 0, 0

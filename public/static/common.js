@@ -9,8 +9,8 @@ let BENCHMARK = null;   // weighted score of an average current faculty member (
 let CAMPUS = null;
 
 async function loadParams() {
-  const res = await fetch("/api/params");
-  const d = await res.json();
+  const d = await getJSON("/api/params");
+  if (!d.ok) throw new Error(d.error);
   PARAM_SIGNATURE = d.signature;
   if (d.limits) LIMITS = d.limits;
   BENCHMARK = d.benchmark ?? null;
@@ -140,6 +140,18 @@ function showMsg(box, kind, text) {
   box.innerHTML = "";
   if (!text) return;
   box.appendChild(el("div", { class: "msg " + kind, text }));
+}
+
+// GET a JSON API; always resolves to an object with ok/error, even if the server sent HTML.
+async function getJSON(url) {
+  let res;
+  try { res = await fetch(url); }
+  catch (e) { return { ok: false, error: "Could not reach the server: " + e.message }; }
+  try {
+    const d = await res.json();
+    if (!res.ok && d.ok === undefined) d.ok = false;
+    return d;
+  } catch { return { ok: false, error: "Server returned an invalid response (HTTP " + res.status + ")." }; }
 }
 
 async function postJSON(url, body) {

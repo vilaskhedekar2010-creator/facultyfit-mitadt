@@ -210,9 +210,10 @@ async function predict(prefix = "") {
     "predictions are blocked until the model is retrained.");
   updateCount();
   try {
-    const d = await (await fetch("/api/model")).json();
+    const d = await getJSON("/api/model");
     const warn = document.getElementById("modelWarn");
-    if (!d.exists) warn.innerHTML = '<div class="msg error">No trained model yet. <a href="/train">Train the model</a> first.</div>';
+    if (!d.ok) showMsg(warn, "error", d.error);
+    else if (!d.exists) warn.innerHTML = '<div class="msg error">No trained model yet. <a href="/train">Train the model</a> first.</div>';
     else if (d.status === "stale") warn.innerHTML = '<div class="msg error">The parameters or weights changed after the model was trained. <a href="/train">Retrain the model</a> before predicting.</div>';
     else if (d.status === "unreadable") warn.innerHTML = '<div class="msg error">The saved model cannot be read. <a href="/train">Train it again</a>.</div>';
   } catch (e) { /* status is informational only */ }

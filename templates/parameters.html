@@ -12,6 +12,7 @@
   <nav><a href="/">Home</a><a href="/train">Train</a><a href="/test">Test</a><a href="/parameters" class="active">Parameters</a></nav>
 </header>
 <main>
+  <div id="setupProblems"></div>
   <!-- First use: create the admin password -->
   <div class="card narrow" id="setupCard" hidden>
     <h2>Create admin password</h2>
@@ -213,7 +214,8 @@ function collect() {
 }
 
 async function loadEditor() {
-  const d = await (await fetch("/api/params")).json();
+  const d = await getJSON("/api/params");
+  if (!d.ok) { showMsg($("editMsg"), "error", d.error); return; }
   saved = d.parameters;
   render(saved);
   renderCampus(d.campus, d.active, d.benchmark);
@@ -266,13 +268,17 @@ $("btnCampusSave").onclick = async () => {
     if (d.error === "Admin login required.") { showState(); return; }
     showMsg($("campusMsg"), "error", d.error); return;
   }
-  const p = await (await fetch("/api/params")).json();
-  renderCampus(d.campus, p.active, d.benchmark);
+  const p = await getJSON("/api/params");
+  if (p.ok) renderCampus(d.campus, p.active, d.benchmark);
   showMsg($("campusMsg"), "success", "Campus profile saved. Generate new sample rows on the Train page to use it.");
 };
 
 async function showState() {
-  const s = await (await fetch("/api/admin/status")).json();
+  const s = await getJSON("/api/admin/status");
+  const box = $("setupProblems");
+  box.innerHTML = "";
+  if (!s.ok) { showMsg(box, "error", s.error); return; }
+  (s.problems || []).forEach(p => box.appendChild(el("div", { class: "msg error", text: p })));
   $("setupCard").hidden = s.password_set;
   $("loginCard").hidden = !s.password_set || s.logged_in;
   $("editorCard").hidden = !s.logged_in;
@@ -331,8 +337,8 @@ async function save(body, okText) {
     }
     saved = d.parameters;
     render(saved);
-    const p = await (await fetch("/api/params")).json();   // weights changed -> new pass mark / links
-    renderCampus(p.campus, p.active, p.benchmark);
+    const p = await getJSON("/api/params");   // weights changed -> new pass mark / links
+    if (p.ok) renderCampus(p.campus, p.active, p.benchmark);
     const note = d.model_status === "stale" ? " The trained model is now out of date: retrain it on the Train page." :
       d.model_status === "none" ? " Next: train a model on the Train page." : "";
     showMsg($("editMsg"), d.model_status === "stale" ? "info" : "success", okText + note);

@@ -1,13 +1,24 @@
-"""API checks with Flask's test client. Run: python test_api.py"""
+"""API checks with Flask's test client. Run: python test_api.py
+
+Runs against a temporary local store (never the real files), then repeats the key flows against a
+fake Upstash Redis REST server and in simulated Vercel mode.
+"""
 import io
+import json
 import os
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+for var in ("VERCEL", "SECRET_KEY", "ADMIN_PASSWORD", "KV_REST_API_URL", "KV_REST_API_TOKEN",
+            "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
+    os.environ.pop(var, None)          # behave like a local run, whatever this shell has set
 
 import app as appmod
+import storage
 
 TMP = tempfile.mkdtemp()
-appmod.MODEL_PATH = os.path.join(TMP, "test_model.pkl")
-appmod.CONFIG_PATH = os.path.join(TMP, "parameters.json")   # never touch the real config
+appmod.STORE = storage.LocalStore(TMP)          # never touch the real parameters / model
 client = appmod.app.test_client()
 
 F = [p["key"] for p in appmod.DEFAULT_PARAMETERS]
@@ -141,7 +152,8 @@ updated = info["training_rows"] + [dict(zip(F + ["Suitable"], [2, 1, 7, 10, 8.0,
 body = check("retrain with loaded rows + 1 new row", client.post("/api/train", json={"rows": updated}), 200)
 assert body["rows"] == 16 and client.get("/api/model").get_json()["rows"] == 16
 body = check("clear trained model", client.post("/api/model/clear", json={}), 200)
-assert body["cleared"] and not os.path.exists(appmod.MODEL_PATH)
+assert body["cleared"] and not os.path.exists(os.path.join(TMP, "faculty_model.pkl"))
+assert not os.path.exists(os.path.join(TMP, "faculty_model.json"))
 assert client.get("/api/model").get_json()["exists"] is False
 check("predict after clearing", client.post("/api/predict", json={"rows": test_rows}), 400, "no trained model")
 body = check("clear when no model", client.post("/api/model/clear", json={}), 200)
@@ -347,4 +359,164 @@ for p in ["/parameters"]:
 for p in ["/", "/train", "/test"]:
     assert client.get(p).status_code == 200, p
 print("PASS  pages / /train /test load")
-print(f"\nAll {passed + 1} checks passed.")
+passed += 1
+assert client.get("/static/common.js").status_code == 200 and client.get("/static/style.css").status_code == 200
+print("PASS  static files served from public/static")
+passed += 1
+
+# ---------------------------------------------------------------------------
+# Every API error is JSON, never an HTML 500 page
+# ---------------------------------------------------------------------------
+check("unknown API route -> JSON 404", client.get("/api/does-not-exist"), 404, "not found")
+check("wrong method -> JSON 405", client.get("/api/train"), 405, "method not allowed")
+real_shares = appmod.weight_shares
+appmod.weight_shares = lambda *_: (_ for _ in ()).throw(RuntimeError("simulated crash"))
+check("unexpected exception -> JSON 500 with the cause", client.get("/api/params"), 500, "RuntimeError: simulated crash")
+appmod.weight_shares = real_shares
+r = client.post("/api/train", data="{not json", content_type="application/json")
+assert r.is_json and r.status_code == 400
+print("PASS  malformed JSON body -> JSON 400")
+passed += 1
+
+# ---------------------------------------------------------------------------
+# Local: an old parameters.json holding the password hash is migrated out of it
+# ---------------------------------------------------------------------------
+MIG = tempfile.mkdtemp()
+with open(os.path.join(MIG, "parameters.json"), "w", encoding="utf-8") as f:
+    json.dump({"parameters": appmod.DEFAULT_PARAMETERS,
+               "admin_password_hash": appmod.generate_password_hash("legacy-pw")}, f)
+appmod.STORE = storage.LocalStore(MIG)
+appmod.load_config()
+with open(os.path.join(MIG, "parameters.json"), encoding="utf-8") as f:
+    assert "admin_password_hash" not in json.load(f)
+assert os.path.exists(os.path.join(MIG, ".admin_password.json"))
+check("login after migrating hash out of parameters.json", client.post("/api/admin/login", json={"password": "legacy-pw"}), 200)
+client.post("/api/admin/logout")
+
+# ---------------------------------------------------------------------------
+# Upstash Redis backend, against a fake Upstash REST server
+# ---------------------------------------------------------------------------
+FAKE_DB, TOKEN = {}, "test-token"
+
+
+class FakeUpstash(BaseHTTPRequestHandler):
+    def do_POST(self):
+        cmd = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            return self._send(401, {"error": "Unauthorized"})
+        op, key = cmd[0].upper(), cmd[1]
+        if op == "SET":
+            FAKE_DB[key] = cmd[2]; result = "OK"
+        elif op == "GET":
+            result = FAKE_DB.get(key)
+        elif op == "DEL":
+            result = int(FAKE_DB.pop(key, None) is not None)
+        else:
+            return self._send(400, {"error": f"unknown command {op}"})
+        self._send(200, {"result": result})
+
+    def _send(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstash)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+URL = f"http://127.0.0.1:{server.server_port}"
+
+os.environ.update(KV_REST_API_URL=URL, KV_REST_API_TOKEN=TOKEN)
+assert isinstance(storage.make_store(TMP), storage.RedisStore)          # env vars select Redis
+for k in ("KV_REST_API_URL", "KV_REST_API_TOKEN"):
+    os.environ.pop(k)
+os.environ.update(UPSTASH_REDIS_REST_URL=URL, UPSTASH_REDIS_REST_TOKEN=TOKEN)
+assert isinstance(storage.make_store(TMP), storage.RedisStore)          # so do the Upstash names
+for k in ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
+    os.environ.pop(k)
+appmod.STORE = storage.RedisStore(URL, TOKEN)
+print("PASS  KV_REST_API_* and UPSTASH_REDIS_REST_* both select the Redis backend")
+passed += 1
+
+params = client.get("/api/params").get_json()
+assert [p["key"] for p in params["parameters"]] == [p["key"] for p in appmod._read_seed_config()["parameters"]]
+print("PASS  empty Redis starts from the committed parameters.json (its password hash ignored)")
+passed += 1
+
+os.environ["ADMIN_PASSWORD"] = "initial-pw-1"
+assert client.get("/api/admin/status").get_json()["password_set"] is True
+check("Redis: login with ADMIN_PASSWORD", client.post("/api/admin/login", json={"password": "initial-pw-1"}), 200)
+check("Redis: change password", client.post("/api/admin/password", json={"current": "initial-pw-1", "new": "changed-pw-2"}), 200)
+stored = json.loads(storage.base64.b64decode(FAKE_DB["facultyfit:admin"]))
+assert stored["password_hash"].startswith(("scrypt:", "pbkdf2:")) and "changed-pw-2" not in json.dumps(stored)
+client.post("/api/admin/logout")
+check("Redis: old ADMIN_PASSWORD no longer works", client.post("/api/admin/login", json={"password": "initial-pw-1"}), 401, "wrong")
+check("Redis: new password works", client.post("/api/admin/login", json={"password": "changed-pw-2"}), 200)
+check("Redis: save parameters", save_params(defaults), 200)
+assert json.loads(storage.base64.b64decode(FAKE_DB["facultyfit:config"]))["parameters"] == defaults
+
+s = client.get("/api/sample/train?n=100&seed=3").get_json()
+body = check("Redis: train 100 rows", client.post("/api/train", json={"rows": s["rows"]}), 200)
+model_bytes = len(storage.base64.b64decode(FAKE_DB["facultyfit:model"]))
+assert model_bytes < 2_000_000, model_bytes
+print(f"      stored model size {model_bytes / 1024:.0f} KB (compressed)")
+appmod._model_cache.update(version=None, bundle=None)          # like a fresh serverless instance
+t = client.get("/api/sample/test?n=50&seed=4").get_json()
+body = check("Redis: predict on a fresh instance (model loaded from Redis)", client.post("/api/predict", json={"rows": t["rows"]}), 200)
+assert client.get("/api/model").get_json()["status"] == "ok"
+check("Redis: clear model", client.post("/api/model/clear", json={}), 200)
+assert "facultyfit:model" not in FAKE_DB and "facultyfit:model_meta" not in FAKE_DB
+client.post("/api/admin/logout")
+
+appmod.STORE = storage.RedisStore(URL, "wrong-token")
+check("Redis: bad token -> clear JSON error", client.get("/api/params"), 503, "rejected the credentials")
+appmod.STORE = storage.RedisStore("http://127.0.0.1:9", TOKEN, timeout=3)
+check("Redis: unreachable -> clear JSON error", client.get("/api/model"), 503, "could not reach upstash")
+r = client.get("/")
+assert r.status_code == 503 and b"Could not reach Upstash" in r.data and r.content_type.startswith("text/html")
+print("PASS  page shows the storage problem as a readable HTML message")
+passed += 1
+server.shutdown()
+
+# ---------------------------------------------------------------------------
+# Simulated Vercel: read-only file system, missing settings
+# ---------------------------------------------------------------------------
+real_on_vercel = appmod.on_vercel
+appmod.on_vercel = lambda: True
+appmod.STORE = storage.ReadOnlyStore()
+os.environ.pop("ADMIN_PASSWORD", None)
+s = client.get("/api/sample/train?n=20&seed=5").get_json()
+check("Vercel without Redis: train -> JSON 503 explaining storage", client.post("/api/train", json={"rows": s["rows"]}), 503, "Upstash Redis")
+check("Vercel: first visitor cannot pick the admin password", client.post("/api/admin/setup", json={"password": "hacker123"}), 403, "ADMIN_PASSWORD")
+problems = client.get("/api/admin/status").get_json()["problems"]
+assert any("Persistent storage" in p for p in problems) and any("ADMIN_PASSWORD" in p for p in problems), problems
+appmod.SECRET_KEY_OK = False
+check("Vercel without SECRET_KEY: login -> JSON 503", client.post("/api/admin/login", json={"password": "x"}), 503, "SECRET_KEY")
+check("Vercel without SECRET_KEY: password change -> JSON 503", client.post("/api/admin/password", json={"current": "a", "new": "bbbbbb"}), 503, "SECRET_KEY")
+assert any("SECRET_KEY" in p for p in client.get("/api/admin/status").get_json()["problems"])
+r = client.get("/")
+assert r.status_code == 200 and b"SECRET_KEY" in r.data and b"Upstash" in r.data
+print("PASS  Home page lists the missing Vercel settings")
+passed += 1
+appmod.SECRET_KEY_OK = True
+appmod.on_vercel = real_on_vercel
+
+os.environ["VERCEL"] = "1"
+import importlib
+os.environ.pop("SECRET_KEY", None)
+fresh = importlib.reload(appmod)
+assert fresh.SECRET_KEY_OK is False and isinstance(fresh.STORE, storage.ReadOnlyStore)
+os.environ["SECRET_KEY"] = "x" * 40
+fresh = importlib.reload(appmod)
+assert fresh.SECRET_KEY_OK is True and fresh.app.secret_key == "x" * 40 and fresh.app.config["SESSION_COOKIE_SECURE"]
+for k in ("VERCEL", "SECRET_KEY"):
+    os.environ.pop(k)
+print("PASS  on Vercel: SECRET_KEY read from env; missing -> flagged; secure cookies")
+passed += 1
+
+print(f"\nAll {passed} checks passed.")

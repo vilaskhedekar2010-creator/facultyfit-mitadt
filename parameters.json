@@ -68,7 +68,6 @@
       "weight": 5
     }
   ],
-  "admin_password_hash": "scrypt:32768:8:1$Z5CBQcgNT8tWkp8S$72ca708ad32f530409cb96619b75506be15277225c552d29ef7a38bbd7609a737c1807e0d15759bb3f71ace051dec266ba1c8eb573ce0d23bd561f3f2d0e7d60",
   "campus": {
     "total_faculty": 120,
     "masters": 50,
