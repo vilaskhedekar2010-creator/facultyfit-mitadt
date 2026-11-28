@@ -1,0 +1,13 @@
+Set-Content .gitignore -Encoding ascii -Value @"
+venv/
+venv312/
+.venv/
+condaenv/
+__pycache__/
+*.pyc
+faculty_model.pkl
+*.pkl
+.secret_key
+.env
+.vscode/
+"@

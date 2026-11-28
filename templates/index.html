@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Faculty Suitability Recommender</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>Faculty Suitability Recommender</h1>
+  <nav><a href="/" class="active">Home</a><a href="/train">Train</a><a href="/test">Test</a><a href="/parameters">Parameters</a></nav>
+</header>
+<main>
+  <div class="card">
+    <h2>Assistant Professor applicant screening</h2>
+    <p class="muted">Train a weighted Random Forest model on past applicant decisions, then use it to get a
+      suitability recommendation for new applicants. The model uses only the job-relevant parameters your
+      organisation configures. Gender, age, religion, caste and marital status are never allowed.</p>
+    <p><strong>Parameters in use ({{ n_params }}):</strong> <span class="muted">{{ param_labels | join(", ") }}</span></p>
+    <p>
+      {% if status == "ok" %}
+        <span class="status-dot on"></span><strong>Trained model available.</strong>
+        {% if info %}<span class="muted">Trained on {{ info.rows }} rows, training accuracy {{ '%.1f' % (info.accuracy * 100) }}%{% if info.trained_at %}, {{ info.trained_at }}{% endif %}.</span>{% endif %}
+      {% elif status == "stale" %}
+        <span class="status-dot off"></span><strong>Model is out of date.</strong>
+        <span class="muted">The parameters or weights changed after training. Retrain on the Train page.</span>
+      {% elif status == "unreadable" %}
+        <span class="status-dot off"></span><strong>Saved model cannot be read.</strong>
+        <span class="muted">Clear it and train again on the Train page.</span>
+      {% else %}
+        <span class="status-dot off"></span><strong>No trained model yet.</strong>
+        <span class="muted">Go to Train first.</span>
+      {% endif %}
+    </p>
+  </div>
+  <div class="tiles">
+    <a class="card tile" href="/parameters">
+      <h2>0. Parameters &rarr;</h2>
+      <p class="muted">Admin: add or remove selection parameters and set the weight of each. Password protected.</p>
+    </a>
+    <a class="card tile" href="/train">
+      <h2>1. Train &rarr;</h2>
+      <p class="muted">Upload a filled Excel/CSV template or type in 10&ndash;100 past applicants with their outcome (or generate sample rows), then train the model.</p>
+    </a>
+    <a class="card tile" href="/test">
+      <h2>2. Test &rarr;</h2>
+      <p class="muted">Upload a file of applicants for bulk results, or check a single applicant, and get a SUITABLE / NOT SUITABLE recommendation.</p>
+    </a>
+  </div>
+  <p class="note">Recommendation only - final decision by HR panel.</p>
+</main>
+</body>
+</html>

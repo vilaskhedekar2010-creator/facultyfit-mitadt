@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Train Model</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>Faculty Suitability Recommender</h1>
+  <nav><a href="/">Home</a><a href="/train" class="active">Train</a><a href="/test">Test</a><a href="/parameters">Parameters</a></nav>
+</header>
+<main>
+  <div class="card">
+    <h2>Current model</h2>
+    <p id="modelStatus" class="muted">Checking&hellip;</p>
+    <div class="toolbar">
+      <button id="btnLoadPrev" hidden>Load current training data</button>
+      <button id="btnClearModel" class="danger" hidden>Clear trained model</button>
+    </div>
+    <p class="legend">To update the model: load its current training data, edit, add or delete rows, then click
+      <em>Train model</em>. The new model replaces the old one. Use <em>Clear trained model</em> to delete it
+      completely and start again.</p>
+    <div id="modelMsg"></div>
+  </div>
+
+  <div class="card">
+    <h2>Train the model</h2>
+    <p class="muted">Enter <span class="lim-range">10&ndash;100</span> past applicants with the HR panel's outcome. Both Suitable and Not Suitable
+      outcomes must be present. Add the data by uploading a filled template, by typing it in, generating sample rows, or a mix.</p>
+    <div class="weight-panel" id="weightPanel"></div>
+
+    <div class="import-panel">
+      <div class="box">
+        <h3>1. Download template</h3>
+        <p class="muted">Excel has dropdowns and an Instructions sheet. Fill one past applicant per row.
+          Download a new template whenever the parameters change.</p>
+        <div class="row">
+          <a class="btn-link" href="/template/train.xlsx">&#8595; Excel template (.xlsx, with dropdowns)</a>
+          <a class="btn-link" href="/template/train.csv" title="CSV is plain text and cannot hold dropdowns. Type the choice text exactly as shown in the table below, or its number code (0 = first choice).">&#8595; CSV template (no dropdowns)</a>
+        </div>
+      </div>
+      <div class="box">
+        <h3>2. Upload filled file</h3>
+        <p class="muted">Rows are loaded into the table below so you can review or edit them before training.</p>
+        <div class="row">
+          <label class="btn-link file-pick">Choose file&hellip;
+            <input type="file" id="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv">
+          </label>
+          <span class="file-name" id="fileName">No file chosen</span>
+          <button id="btnUpload" class="primary">Upload</button>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="section-title">Training data &mdash; rows: <strong id="count">0</strong> / <span class="lim-max">100</span></h3>
+    <div class="toolbar">
+      <span class="sample-gen">
+        <input type="number" id="sampleN" value="50" min="10" max="100" step="1" title="How many sample rows">
+        <button id="btnSample">Load sample rows</button>
+      </span>
+      <button id="btnAdd">+ Add row</button>
+      <button id="btnClear" class="danger">Clear all</button>
+      <button id="btnTrain" class="primary">Train model</button>
+    </div>
+    <p class="legend" id="scoreHelp" hidden></p>
+    <div class="table-wrap">
+      <table id="tbl">
+        <thead><tr id="headRow"></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="msg"></div>
+  </div>
+
+  <div class="card" id="resultCard" hidden>
+    <h2>Training result</h2>
+    <div class="stats">
+      <div class="stat"><div class="v" id="rRows"></div><div class="k">Training rows</div></div>
+      <div class="stat"><div class="v" id="rAcc"></div><div class="k">Training accuracy</div></div>
+      <div class="stat"><div class="v" id="rSplit"></div><div class="k">Suitable / Not suitable</div></div>
+    </div>
+    <h3>Parameter weight vs. learned importance</h3>
+    <div class="table-wrap">
+      <table class="imp-table">
+        <thead><tr><th>Parameter</th><th>Your weight</th><th>Used in trees</th><th colspan="2">Learned importance</th></tr></thead>
+        <tbody id="imp"></tbody>
+      </table>
+    </div>
+    <p class="legend"><strong>Your weight</strong> is set on the Parameters page; a higher weight puts the parameter in
+      more of the model's decision trees (<strong>Used in trees</strong>). <strong>Learned importance</strong> is how much
+      the trees actually relied on it to match the HR panel's past decisions.
+      Training accuracy is measured on the same rows the model learned from, so it is usually high;
+      use the Test page with known outcomes for a fairer check. Model saved to <code>faculty_model.pkl</code>.</p>
+    <p><a href="/test">Go to Test &rarr;</a></p>
+  </div>
+  <p class="note">Recommendation only - final decision by HR panel.</p>
+</main>
+<script src="{{ url_for('static', filename='common.js') }}"></script>
+<script>
+let MAX_ROWS = 100;
+const tbody = document.querySelector("#tbl tbody");
+const msg = document.getElementById("msg");
+
+function renumber() {
+  [...tbody.rows].forEach((tr, i) => tr.cells[0].textContent = i + 1);
+  document.getElementById("count").textContent = tbody.rows.length;
+}
+
+function addRow(data = {}) {
+  if (tbody.rows.length >= MAX_ROWS) {
+    showMsg(msg, "error", `Maximum ${MAX_ROWS} training rows allowed.`);
+    return;
+  }
+  const tr = el("tr");
+  tr.appendChild(el("td", { text: "" }));
+  featureCells(data).forEach(td => tr.appendChild(td));
+  tr.appendChild(el("td", { class: "score" }));
+  tr.appendChild(el("td", {}, [makeSelect([[1, "Suitable"], [0, "Not suitable"]], data.Suitable ?? 1, "Suitable")]));
+  tr.appendChild(el("td", {}, [el("button", { class: "icon danger", title: "Delete row", text: "✕",
+    onclick: () => { tr.remove(); renumber(); } })]));
+  tbody.appendChild(tr);
+  updateScore(tr);
+  renumber();
+}
+
+// Live weighted score per row, coloured against the campus benchmark.
+function updateScore(tr) {
+  const cell = tr.querySelector("td.score");
+  const s = rowScore(tr);
+  cell.textContent = s === null ? "-" : s.toFixed(1);
+  cell.classList.remove("above", "below", "mismatch");
+  cell.title = "";
+  if (s === null || BENCHMARK === null) return;
+  const above = s >= BENCHMARK;
+  cell.classList.add(above ? "above" : "below");
+  const outcome = Number(tr.querySelector('[data-field="Suitable"]').value);
+  if (outcome !== (above ? 1 : 0)) {
+    cell.classList.add("mismatch");
+    cell.title = `Outcome differs from the weighted-score rule (benchmark ${BENCHMARK}). Fine for real HR decisions; check if this is sample data.`;
+  }
+}
+tbody.addEventListener("input", e => { const tr = e.target.closest("tr"); if (tr) updateScore(tr); });
+tbody.addEventListener("change", e => { const tr = e.target.closest("tr"); if (tr) updateScore(tr); });
+
+document.getElementById("btnSample").onclick = async () => {
+  const n = Number(document.getElementById("sampleN").value);
+  if (!Number.isInteger(n) || n < LIMITS.min_train || n > MAX_ROWS) {
+    showMsg(msg, "error", `Enter a number of sample rows between ${LIMITS.min_train} and ${MAX_ROWS}.`); return;
+  }
+  if (tbody.rows.length && !confirm(`Replace the ${tbody.rows.length} row(s) in the table with ${n} generated sample rows?`)) return;
+  const btn = document.getElementById("btnSample");
+  btn.disabled = true;
+  try {
+    const d = await fetchSamples("train", n);
+    if (!d.ok) { showMsg(msg, "error", d.error); return; }
+    tbody.innerHTML = "";
+    d.rows.forEach(r => addRow(r));
+    document.getElementById("resultCard").hidden = true;
+    const s = d.rows.filter(r => r.Suitable === 1).length;
+    showMsg(msg, "info", `Generated ${d.rows.length} sample rows from the ` +
+      `${d.campus_is_default ? "DEFAULT campus profile (set your own on the Parameters page)" : "campus profile"}: ` +
+      `${s} suitable, ${d.rows.length - s} not suitable. Rule: Suitable when the weighted score is at least ` +
+      `${d.benchmark} (an average current faculty member's score); in a natural applicant pool ` +
+      `${d.natural_pass_pct}% would pass. Made-up demo data: edit any value, outcome or row, then click Train model.`);
+  } catch (e) {
+    showMsg(msg, "error", "Could not reach the server: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+document.getElementById("btnAdd").onclick = () => { addRow(); showMsg(msg); };
+
+setupImport({
+  kind: "train", inputId: "file", buttonId: "btnUpload", msgBox: msg,
+  onRows: rows => {
+    const replace = !tbody.rows.length || confirm(
+      "Replace the " + tbody.rows.length + " row(s) already in the table?\n\nOK = replace, Cancel = add to them.");
+    if (replace) tbody.innerHTML = "";
+    const room = MAX_ROWS - tbody.rows.length;
+    if (rows.length > room) {
+      showMsg(msg, "error", `The file has ${rows.length} rows but only ${room} more fit (max ${MAX_ROWS}). Nothing was added.`);
+      return;
+    }
+    rows.forEach(r => addRow(r));
+    document.getElementById("resultCard").hidden = true;
+    const s = rows.filter(r => r.Suitable === 1).length;
+    showMsg(msg, "success", `Loaded ${rows.length} rows from the file (${s} suitable, ${rows.length - s} not suitable). ` +
+      "Review them, then click Train model.");
+  },
+});
+document.getElementById("btnClear").onclick = () => {
+  tbody.innerHTML = ""; renumber(); showMsg(msg);
+  document.getElementById("resultCard").hidden = true;
+};
+
+function showImportance(list) {
+  const imp = document.getElementById("imp");
+  imp.innerHTML = "";
+  for (const d of list) {
+    const bar = el("div", { class: "bar" }, [el("span", { style: "width:" + d.importance_pct + "%" })]);
+    imp.appendChild(el("tr", {}, [
+      el("td", { text: d.label }), el("td", { text: d.weight_pct + "%" }), el("td", { text: d.trees_pct + "%" }),
+      el("td", { class: "bar-cell" }, [bar]), el("td", { text: d.importance_pct + "%" }),
+    ]));
+  }
+}
+
+document.getElementById("btnTrain").onclick = async () => {
+  const rows = [];
+  let allValid = true;
+  [...tbody.rows].forEach(tr => { const r = readRow(tr); rows.push(r.row); allValid = allValid && r.valid; });
+  if (!allValid) { showMsg(msg, "error", "Please fix the highlighted cells (empty or out of range)."); return; }
+
+  const btn = document.getElementById("btnTrain");
+  btn.disabled = true; btn.textContent = "Training...";
+  try {
+    const data = await postJSON("/api/train", { rows });
+    if (!data.ok) { showMsg(msg, "error", data.error); document.getElementById("resultCard").hidden = true; return; }
+    showMsg(msg, "success", "Model trained and saved to faculty_model.pkl.");
+    document.getElementById("rRows").textContent = data.rows;
+    document.getElementById("rAcc").textContent = data.train_accuracy + "%";
+    document.getElementById("rSplit").textContent = data.suitable + " / " + data.not_suitable;
+    showImportance(data.feature_importance);
+    document.getElementById("resultCard").hidden = false;
+    refreshModelStatus();
+  } catch (e) {
+    showMsg(msg, "error", "Could not reach the server: " + e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "Train model";
+  }
+};
+
+// ---- Current model: status, load its data, clear it ----
+const modelMsg = document.getElementById("modelMsg");
+const btnLoadPrev = document.getElementById("btnLoadPrev");
+const btnClearModel = document.getElementById("btnClearModel");
+let prevRows = [];
+
+async function refreshModelStatus() {
+  const status = document.getElementById("modelStatus");
+  try {
+    const res = await fetch("/api/model");
+    const d = await res.json();
+    prevRows = (d.exists && d.training_rows) || [];
+    btnClearModel.hidden = !d.exists;
+    btnLoadPrev.hidden = !prevRows.length;
+    status.innerHTML = "";
+    const dot = el("span", { class: "status-dot " + (d.status === "ok" ? "on" : "off") });
+    let text;
+    if (!d.exists) text = "No trained model yet. Add training rows below and click Train model.";
+    else if (!d.readable) text = "A model file exists but cannot be read. Clear it and train again.";
+    else {
+      text = `${d.status === "stale" ? "Out-of-date model" : "Trained model available"}: ${d.rows} rows, ` +
+        `training accuracy ${d.train_accuracy}%` + (d.trained_at ? `, trained ${d.trained_at}.` : ".");
+      if (d.status === "stale") text += " The parameters or weights have changed since then, so predictions are " +
+        "blocked until you retrain. Load its training data, fill in any new columns, and click Train model.";
+      else if (!prevRows.length) text += " (This model was saved before training data was stored, so its rows cannot be reloaded.)";
+    }
+    status.appendChild(dot);
+    status.appendChild(document.createTextNode(text));
+  } catch (e) {
+    status.textContent = "Could not check the model status: " + e.message;
+  }
+}
+
+btnLoadPrev.onclick = () => {
+  if (!prevRows.length) return;
+  if (tbody.rows.length && !confirm(`Replace the ${tbody.rows.length} row(s) in the table with the model's ${prevRows.length} training rows?`)) return;
+  tbody.innerHTML = "";
+  prevRows.forEach(r => addRow(r));
+  const missing = FEATURES.filter(f => !prevRows.every(r => f.key in r)).map(f => f.label);
+  document.getElementById("resultCard").hidden = true;
+  showMsg(msg, "info", `Loaded the model's ${prevRows.length} training rows.` +
+    (missing.length ? ` New parameter(s) need values: ${missing.join(", ")}.` : "") +
+    " Edit, add or delete rows, then click Train model.");
+  showMsg(modelMsg);
+  document.getElementById("tbl").scrollIntoView({ behavior: "smooth", block: "start" });
+};
+
+btnClearModel.onclick = async () => {
+  if (!confirm("Delete the trained model (faculty_model.pkl)?\n\nPredictions will not work until you train again. Rows in the table below are kept.")) return;
+  btnClearModel.disabled = true;
+  try {
+    const d = await postJSON("/api/model/clear", {});
+    showMsg(modelMsg, d.ok ? "success" : "error", d.ok ? d.message + " Train a new model below." : d.error);
+    document.getElementById("resultCard").hidden = true;
+  } catch (e) {
+    showMsg(modelMsg, "error", "Could not reach the server: " + e.message);
+  } finally {
+    btnClearModel.disabled = false;
+    refreshModelStatus();
+  }
+};
+
+(async function init() {
+  try {
+    await loadParams();
+  } catch (e) {
+    showMsg(msg, "error", "Could not load the parameters: " + e.message);
+    return;
+  }
+  const head = document.getElementById("headRow");
+  const scoreTh = el("th", { text: "Weighted score" });
+  scoreTh.appendChild(el("div", { class: "th-hint", text: BENCHMARK === null ? "0-100" : `pass mark ${BENCHMARK}` }));
+  [el("th", { text: "#" }), ...featureHeaders(), scoreTh, el("th", { text: "Outcome" }), el("th", { text: "" })]
+    .forEach(th => head.appendChild(th));
+  if (BENCHMARK !== null) {
+    const help = document.getElementById("scoreHelp");
+    help.hidden = false;
+    help.textContent = `Weighted score = each value scaled 0–1 (lowest to highest) × its weight share, totalled to 0–100. ` +
+      `Green = at or above ${BENCHMARK}, the score of an average current faculty member from the campus profile` +
+      `${CAMPUS && CAMPUS.is_default ? " (default profile; the admin can set your campus figures on the Parameters page)" : ""}; red = below. ` +
+      `Generated sample rows always follow this rule. A dashed outline marks an Outcome that differs from it, which is ` +
+      `normal for real HR decisions.`;
+  }
+  renderWeightPanel(document.getElementById("weightPanel"),
+    "The model will be trained with these weights: a higher weight puts the parameter in more of its decision " +
+    "trees. The admin can change them on the Parameters page (the model must then be retrained).");
+  MAX_ROWS = LIMITS.max_train;
+  document.querySelectorAll(".lim-max").forEach(e => e.textContent = MAX_ROWS);
+  document.querySelectorAll(".lim-range").forEach(e => e.textContent = `${LIMITS.min_train}–${MAX_ROWS}`);
+  const sn = document.getElementById("sampleN");
+  sn.min = LIMITS.min_train; sn.max = MAX_ROWS;
+  renumber();
+  refreshModelStatus();
+})();
+</script>
+</body>
+</html>

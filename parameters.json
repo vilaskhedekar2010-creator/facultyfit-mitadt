@@ -1,0 +1,83 @@
+{
+  "parameters": [
+    {
+      "key": "Highest_Qualification",
+      "label": "Highest Qualification",
+      "type": "choice",
+      "choices": [
+        "Master's",
+        "PhD pursuing",
+        "PhD awarded"
+      ],
+      "weight": 25
+    },
+    {
+      "key": "Research_Publications",
+      "label": "Research Publications",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "decimals": 0,
+      "weight": 20
+    },
+    {
+      "key": "Teaching_Experience_Yrs",
+      "label": "Teaching Experience (Years)",
+      "type": "number",
+      "min": 0,
+      "max": 40,
+      "decimals": 1,
+      "weight": 15
+    },
+    {
+      "key": "Interview_Score",
+      "label": "Interview Score",
+      "type": "number",
+      "min": 0,
+      "max": 10,
+      "decimals": 1,
+      "weight": 15
+    },
+    {
+      "key": "Demo_Lecture_Score",
+      "label": "Demo Lecture Score",
+      "type": "number",
+      "min": 0,
+      "max": 10,
+      "decimals": 1,
+      "weight": 15
+    },
+    {
+      "key": "NET_SET_Qualified",
+      "label": "NET/SET Qualified",
+      "type": "choice",
+      "choices": [
+        "No",
+        "Yes"
+      ],
+      "weight": 5
+    },
+    {
+      "key": "Internal_Faculty_Recommendation",
+      "label": "Internal Faculty Recommendation",
+      "type": "choice",
+      "choices": [
+        "No",
+        "Yes"
+      ],
+      "weight": 5
+    }
+  ],
+  "admin_password_hash": "scrypt:32768:8:1$Z5CBQcgNT8tWkp8S$72ca708ad32f530409cb96619b75506be15277225c552d29ef7a38bbd7609a737c1807e0d15759bb3f71ace051dec266ba1c8eb573ce0d23bd561f3f2d0e7d60",
+  "campus": {
+    "total_faculty": 120,
+    "masters": 50,
+    "phd_pursuing": 30,
+    "phd_completed": 40,
+    "avg_publications": 8.0,
+    "avg_experience": 9.0,
+    "qual_key": "Highest_Qualification",
+    "pubs_key": "Research_Publications",
+    "exp_key": "Teaching_Experience_Yrs"
+  }
+}

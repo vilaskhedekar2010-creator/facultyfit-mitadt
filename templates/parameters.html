@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Selection Parameters</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>Faculty Suitability Recommender</h1>
+  <nav><a href="/">Home</a><a href="/train">Train</a><a href="/test">Test</a><a href="/parameters" class="active">Parameters</a></nav>
+</header>
+<main>
+  <!-- First use: create the admin password -->
+  <div class="card narrow" id="setupCard" hidden>
+    <h2>Create admin password</h2>
+    <p class="muted">Only the admin can change the selection parameters and weights. Set a password now
+      (at least 6 characters). HR users can still train and test without it.</p>
+    <form id="setupForm" class="stack">
+      <label>Password <input type="password" id="setupPw" autocomplete="new-password" required minlength="6"></label>
+      <label>Confirm password <input type="password" id="setupPw2" autocomplete="new-password" required minlength="6"></label>
+      <button class="primary" type="submit">Create password</button>
+    </form>
+    <div id="setupMsg"></div>
+  </div>
+
+  <!-- Login -->
+  <div class="card narrow" id="loginCard" hidden>
+    <h2>Admin login</h2>
+    <p class="muted">Log in to add, remove or re-weight the selection parameters.</p>
+    <form id="loginForm" class="stack">
+      <label>Password <input type="password" id="loginPw" autocomplete="current-password" required></label>
+      <button class="primary" type="submit">Log in</button>
+    </form>
+    <div id="loginMsg"></div>
+  </div>
+
+  <!-- Editor -->
+  <div class="card" id="editorCard" hidden>
+    <div class="title-row">
+      <h2>Selection parameters &amp; weights</h2>
+      <button id="btnLogout">Log out</button>
+    </div>
+    <p class="muted">Add the criteria your organisation uses to judge applicants and how much each one should count.
+      <strong>Weight</strong> is relative (0&ndash;100): a parameter with weight 30 counts about twice as much as one with 15.
+      The model gives higher-weight parameters more of its decision trees; it still learns the actual pattern from
+      HR's past outcomes. Weight <strong>0</strong> switches a parameter off (hidden from the Train/Test pages and templates).</p>
+    <ul class="legend tight">
+      <li><strong>Number</strong>: a score or count with a minimum and maximum (e.g. Interview Score 0&ndash;10).</li>
+      <li><strong>Choice</strong>: a fixed list, separated by commas, <strong>from lowest to highest</strong>
+        (e.g. <em>Master's, PhD pursuing, PhD awarded</em>). Order matters: it is stored as 0, 1, 2&hellip;</li>
+      <li>Not allowed: gender, age, religion, caste, marital status or similar personal characteristics.</li>
+    </ul>
+
+    <div class="table-wrap">
+      <table id="ptbl" class="param-table">
+        <thead><tr>
+          <th>#</th><th>Parameter name</th><th>Type</th><th>Allowed values</th>
+          <th>Weight (0&ndash;100)</th><th>Share</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+        <tfoot><tr><td></td><td colspan="3" class="legend">Active parameters: <span id="activeCount">0</span></td>
+          <td class="legend">Total <span id="weightTotal">0</span></td><td class="legend">100%</td><td></td></tr></tfoot>
+      </table>
+    </div>
+    <div class="toolbar">
+      <button id="btnAddParam">+ Add parameter</button>
+      <button id="btnSave" class="primary">Save parameters</button>
+      <button id="btnDiscard">Discard changes</button>
+      <button id="btnReset" class="danger">Reset to defaults</button>
+      <span id="dirty" class="dirty" hidden>Unsaved changes</span>
+    </div>
+    <div id="editMsg"></div>
+    <p class="note">After saving changes to parameters or weights, the current model is out of date.
+      Go to <a href="/train">Train</a>, load the current training data, fill any new columns, and retrain.
+      Download new Excel/CSV templates too.</p>
+  </div>
+
+  <div class="card" id="campusCard" hidden>
+    <h2>Campus profile</h2>
+    <p class="muted">Describe your current teaching faculty. These figures are used to generate realistic
+      <strong>sample</strong> training and test rows, and set the sample pass mark: an applicant is marked
+      Suitable when their weighted score is at least that of an <strong>average current faculty member</strong>.
+      They do not change a trained model.</p>
+    <div id="campusDefault" class="msg info" hidden>Default figures are shown. Enter your campus figures and click Save campus profile.</div>
+    <div class="campus-grid">
+      <label>Total teaching faculty / employees on campus <input type="number" id="cTotal" min="1" step="1"></label>
+      <label>How many have a Master's (highest) <input type="number" id="cMasters" min="0" step="1"></label>
+      <label>How many are pursuing a PhD <input type="number" id="cPursuing" min="0" step="1"></label>
+      <label>How many have completed a PhD <input type="number" id="cCompleted" min="0" step="1"></label>
+      <label>Average publications per faculty (overall, till date) <input type="number" id="cPubs" min="0" step="0.1"></label>
+      <label>Average total experience of all faculty (years) <input type="number" id="cExp" min="0" max="60" step="0.1"></label>
+    </div>
+    <p class="legend" id="cCountNote"></p>
+    <h3 class="section-title">Which parameters these figures describe</h3>
+    <div class="campus-grid">
+      <label>Qualification parameter <select id="cQualKey"></select></label>
+      <label>Publications parameter <select id="cPubsKey"></select></label>
+      <label>Experience parameter <select id="cExpKey"></select></label>
+    </div>
+    <p class="legend">Qualification must be a Choice parameter with 3 choices in the order Master's, PhD pursuing,
+      PhD awarded. Parameters not linked here are sampled across their whole range and counted at mid-range
+      for the average faculty member.</p>
+    <div class="toolbar">
+      <button id="btnCampusSave" class="primary">Save campus profile</button>
+      <span class="bench" id="cBench"></span>
+    </div>
+    <div id="campusMsg"></div>
+  </div>
+
+  <div class="card narrow" id="pwCard" hidden>
+    <h2>Change admin password</h2>
+    <form id="pwForm" class="stack">
+      <label>Current password <input type="password" id="pwCur" autocomplete="current-password" required></label>
+      <label>New password <input type="password" id="pwNew" autocomplete="new-password" required minlength="6"></label>
+      <label>Confirm new password <input type="password" id="pwNew2" autocomplete="new-password" required minlength="6"></label>
+      <button type="submit">Change password</button>
+    </form>
+    <div id="pwMsg"></div>
+  </div>
+</main>
+<script src="{{ url_for('static', filename='common.js') }}"></script>
+<script>
+const $ = id => document.getElementById(id);
+const ptbody = document.querySelector("#ptbl tbody");
+let saved = [];   // parameters as last loaded from the server
+
+function setDirty(on) { $("dirty").hidden = !on; }
+
+function settingsCell(p) {
+  const td = el("td", { class: "settings" });
+  const num = el("div", { class: "inline num-settings" }, [
+    el("label", { text: "Min " }, [el("input", { type: "number", class: "p-min", step: "any", value: p.min ?? 0 })]),
+    el("label", { text: "Max " }, [el("input", { type: "number", class: "p-max", step: "any", value: p.max ?? 10 })]),
+    el("label", { text: "Decimals " }, [makeSelect([[0, "0"], [1, "1"], [2, "2"], [3, "3"]], p.decimals ?? 1, "")]),
+  ]);
+  num.querySelector("select").className = "p-dec";
+  num.querySelector("select").removeAttribute("data-field");
+  const ch = el("div", { class: "choice-settings" }, [
+    el("input", { type: "text", class: "p-choices", placeholder: "Lowest, ..., Highest  (e.g. No, Yes)",
+      value: (p.choices || []).join(", ") }),
+  ]);
+  td.appendChild(num); td.appendChild(ch);
+  return td;
+}
+
+function syncType(tr) {
+  const isChoice = tr.querySelector(".p-type").value === "choice";
+  tr.querySelector(".num-settings").hidden = isChoice;
+  tr.querySelector(".choice-settings").hidden = !isChoice;
+}
+
+function addParamRow(p = { label: "", type: "number", min: 0, max: 10, decimals: 1, weight: 10 }) {
+  const tr = el("tr");
+  if (p.key) tr.dataset.key = p.key;
+  const type = makeSelect([["number", "Number"], ["choice", "Choice"]], p.type, "");
+  type.className = "p-type"; type.removeAttribute("data-field");
+  type.addEventListener("change", () => syncType(tr));
+  tr.appendChild(el("td", { class: "num" }));
+  tr.appendChild(el("td", {}, [el("input", { type: "text", class: "p-label name", maxlength: "60",
+    placeholder: "e.g. Subject Knowledge Test", value: p.label })]));
+  tr.appendChild(el("td", {}, [type]));
+  tr.appendChild(settingsCell(p));
+  tr.appendChild(el("td", {}, [el("input", { type: "number", class: "p-weight", min: "0", max: "100", step: "any", value: p.weight })]));
+  tr.appendChild(el("td", { class: "share" }));
+  tr.appendChild(el("td", { class: "actions" }, [
+    el("button", { class: "icon", title: "Move up", text: "↑", onclick: () => { if (tr.previousElementSibling) { tr.parentNode.insertBefore(tr, tr.previousElementSibling); changed(); } } }),
+    el("button", { class: "icon", title: "Move down", text: "↓", onclick: () => { if (tr.nextElementSibling) { tr.parentNode.insertBefore(tr.nextElementSibling, tr); changed(); } } }),
+    el("button", { class: "icon danger", title: "Delete parameter", text: "✕", onclick: () => { tr.remove(); changed(); } }),
+  ]));
+  ptbody.appendChild(tr);
+  syncType(tr);
+  return tr;
+}
+
+function recalc() {
+  const rows = [...ptbody.rows];
+  rows.forEach((tr, i) => tr.cells[0].textContent = i + 1);
+  const weights = rows.map(tr => Math.max(0, Number(tr.querySelector(".p-weight").value) || 0));
+  const total = weights.reduce((a, b) => a + b, 0);
+  rows.forEach((tr, i) => {
+    tr.classList.toggle("inactive", weights[i] === 0);
+    tr.querySelector(".share").textContent = weights[i] === 0 ? "off" : (total ? (weights[i] / total * 100).toFixed(1) + "%" : "-");
+  });
+  $("weightTotal").textContent = +total.toFixed(2);
+  $("activeCount").textContent = weights.filter(w => w > 0).length;
+}
+
+function changed() { recalc(); setDirty(true); }
+ptbody.addEventListener("input", changed);
+ptbody.addEventListener("change", changed);
+
+function render(params) {
+  ptbody.innerHTML = "";
+  params.forEach(p => addParamRow(p));
+  recalc(); setDirty(false);
+}
+
+function collect() {
+  return [...ptbody.rows].map(tr => {
+    const p = { label: tr.querySelector(".p-label").value, type: tr.querySelector(".p-type").value,
+      weight: tr.querySelector(".p-weight").value };
+    if (tr.dataset.key) p.key = tr.dataset.key;
+    if (p.type === "number") {
+      p.min = tr.querySelector(".p-min").value; p.max = tr.querySelector(".p-max").value;
+      p.decimals = Number(tr.querySelector(".p-dec").value);
+    } else {
+      p.choices = tr.querySelector(".p-choices").value;
+    }
+    return p;
+  });
+}
+
+async function loadEditor() {
+  const d = await (await fetch("/api/params")).json();
+  saved = d.parameters;
+  render(saved);
+  renderCampus(d.campus, d.active, d.benchmark);
+}
+
+// ---- Campus profile ----
+const CAMPUS_FIELDS = { cTotal: "total_faculty", cMasters: "masters", cPursuing: "phd_pursuing",
+  cCompleted: "phd_completed", cPubs: "avg_publications", cExp: "avg_experience" };
+
+function fillLinkSelect(id, options, value) {
+  const s = $(id);
+  s.innerHTML = "";
+  s.appendChild(el("option", { value: "", text: "(not linked)" }));
+  options.forEach(p => s.appendChild(el("option", { value: p.key, text: p.label })));
+  s.value = options.some(p => p.key === value) ? value : "";
+}
+
+function countNote() {
+  const total = Number($("cTotal").value) || 0;
+  const counted = ["cMasters", "cPursuing", "cCompleted"].reduce((a, id) => a + (Number($(id).value) || 0), 0);
+  const pct = id => counted ? Math.round((Number($(id).value) || 0) / counted * 100) : 0;
+  let note = "";
+  if (counted) {
+    note = `Qualification mix used for samples: Master's ${pct("cMasters")}%, PhD pursuing ${pct("cPursuing")}%, ` +
+      `PhD completed ${pct("cCompleted")}% (${counted} of ${total} faculty counted` +
+      (counted < total ? "; the rest are not used" : "") + ").";
+    if (counted > total) note += " This is more than the total!";
+  }
+  $("cCountNote").textContent = note;
+}
+["cTotal", "cMasters", "cPursuing", "cCompleted"].forEach(id => $(id).addEventListener("input", countNote));
+
+function renderCampus(c, active, bench) {
+  for (const [id, field] of Object.entries(CAMPUS_FIELDS)) $(id).value = c[field];
+  fillLinkSelect("cQualKey", active.filter(p => p.type === "choice" && p.choices.length === 3), c.qual_key);
+  fillLinkSelect("cPubsKey", active.filter(p => p.type === "number"), c.pubs_key);
+  fillLinkSelect("cExpKey", active.filter(p => p.type === "number"), c.exp_key);
+  $("campusDefault").hidden = !c.is_default;
+  $("cBench").textContent = bench === null || bench === undefined ? "" :
+    `Average faculty member's weighted score (sample pass mark): ${bench} / 100`;
+  countNote();
+}
+
+$("btnCampusSave").onclick = async () => {
+  const body = {};
+  for (const [id, field] of Object.entries(CAMPUS_FIELDS)) body[field] = $(id).value;
+  body.qual_key = $("cQualKey").value; body.pubs_key = $("cPubsKey").value; body.exp_key = $("cExpKey").value;
+  const d = await postJSON("/api/admin/campus", body);
+  if (!d.ok) {
+    if (d.error === "Admin login required.") { showState(); return; }
+    showMsg($("campusMsg"), "error", d.error); return;
+  }
+  const p = await (await fetch("/api/params")).json();
+  renderCampus(d.campus, p.active, d.benchmark);
+  showMsg($("campusMsg"), "success", "Campus profile saved. Generate new sample rows on the Train page to use it.");
+};
+
+async function showState() {
+  const s = await (await fetch("/api/admin/status")).json();
+  $("setupCard").hidden = s.password_set;
+  $("loginCard").hidden = !s.password_set || s.logged_in;
+  $("editorCard").hidden = !s.logged_in;
+  $("pwCard").hidden = !s.logged_in;
+  $("campusCard").hidden = !s.logged_in;
+  if (s.logged_in) await loadEditor();
+  else if (s.password_set) $("loginPw").focus();
+  else $("setupPw").focus();
+}
+
+$("setupForm").onsubmit = async e => {
+  e.preventDefault();
+  if ($("setupPw").value !== $("setupPw2").value) { showMsg($("setupMsg"), "error", "The passwords do not match."); return; }
+  const d = await postJSON("/api/admin/setup", { password: $("setupPw").value });
+  if (!d.ok) { showMsg($("setupMsg"), "error", d.error); return; }
+  showState();
+};
+
+$("loginForm").onsubmit = async e => {
+  e.preventDefault();
+  const d = await postJSON("/api/admin/login", { password: $("loginPw").value });
+  $("loginPw").value = "";
+  if (!d.ok) { showMsg($("loginMsg"), "error", d.error); return; }
+  showMsg($("loginMsg"));
+  showState();
+};
+
+$("btnLogout").onclick = async () => {
+  if (!$("dirty").hidden && !confirm("You have unsaved changes. Log out anyway?")) return;
+  await postJSON("/api/admin/logout", {});
+  showState();
+};
+
+$("pwForm").onsubmit = async e => {
+  e.preventDefault();
+  if ($("pwNew").value !== $("pwNew2").value) { showMsg($("pwMsg"), "error", "The new passwords do not match."); return; }
+  const d = await postJSON("/api/admin/password", { current: $("pwCur").value, new: $("pwNew").value });
+  showMsg($("pwMsg"), d.ok ? "success" : "error", d.ok ? "Password changed." : d.error);
+  if (d.ok) $("pwForm").reset();
+};
+
+$("btnAddParam").onclick = () => {
+  const tr = addParamRow();
+  changed();
+  tr.querySelector(".p-label").focus();
+};
+
+async function save(body, okText) {
+  const btn = $("btnSave");
+  btn.disabled = true;
+  try {
+    const d = await postJSON("/api/admin/params", body);
+    if (!d.ok) {
+      if (d.error === "Admin login required.") { showState(); return; }
+      showMsg($("editMsg"), "error", d.error); return;
+    }
+    saved = d.parameters;
+    render(saved);
+    const p = await (await fetch("/api/params")).json();   // weights changed -> new pass mark / links
+    renderCampus(p.campus, p.active, p.benchmark);
+    const note = d.model_status === "stale" ? " The trained model is now out of date: retrain it on the Train page." :
+      d.model_status === "none" ? " Next: train a model on the Train page." : "";
+    showMsg($("editMsg"), d.model_status === "stale" ? "info" : "success", okText + note);
+  } catch (e) {
+    showMsg($("editMsg"), "error", "Could not reach the server: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btnSave").onclick = () => save({ parameters: collect() }, "Parameters saved.");
+$("btnDiscard").onclick = () => { render(saved); showMsg($("editMsg")); };
+$("btnReset").onclick = () => {
+  if (!confirm("Replace all parameters with the 6 default ones (qualification, NET/SET, experience, publications, demo lecture, interview)?")) return;
+  save({ reset: true }, "Default parameters restored.");
+};
+
+window.addEventListener("beforeunload", e => { if (!$("dirty").hidden) { e.preventDefault(); e.returnValue = ""; } });
+
+showState();
+</script>
+</body>
+</html>

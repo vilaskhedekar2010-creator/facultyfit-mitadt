@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Test Applicants</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>Faculty Suitability Recommender</h1>
+  <nav><a href="/">Home</a><a href="/train">Train</a><a href="/test" class="active">Test</a><a href="/parameters">Parameters</a></nav>
+</header>
+<main>
+  <div class="card">
+    <h2>Predict new applicants</h2>
+    <div id="modelWarn"></div>
+    <p class="muted">Upload a file to check many applicants at once, or add a single applicant by hand.
+      The optional <strong>Actual</strong> column lets you check the model against known outcomes (test accuracy).</p>
+
+    <div class="weight-panel" id="weightPanel"></div>
+
+    <div class="import-panel">
+      <div class="box">
+        <h3>Bulk: 1. Download template</h3>
+        <p class="muted">Excel has dropdowns and an Instructions sheet. Up to 1000 applicants per file.</p>
+        <div class="row">
+          <a class="btn-link" href="/template/test.xlsx">&#8595; Excel template (.xlsx, with dropdowns)</a>
+          <a class="btn-link" href="/template/test.csv" title="CSV is plain text and cannot hold dropdowns. Type the choice text exactly as shown in the table below, or its number code (0 = first choice).">&#8595; CSV template (no dropdowns)</a>
+        </div>
+      </div>
+      <div class="box">
+        <h3>Bulk: 2. Upload filled file</h3>
+        <p class="muted">Applicants are loaded below and predicted straight away. Results can be downloaded.</p>
+        <div class="row">
+          <label class="btn-link file-pick">Choose file&hellip;
+            <input type="file" id="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv">
+          </label>
+          <span class="file-name" id="fileName">No file chosen</span>
+          <button id="btnUpload" class="primary">Upload &amp; predict</button>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="section-title">Applicants &mdash; <span id="count">0</span></h3>
+    <div class="toolbar">
+      <span class="sample-gen">
+        <input type="number" id="sampleN" value="10" min="1" max="1000" step="1" title="How many sample applicants">
+        <button id="btnSample">Load sample test rows</button>
+      </span>
+      <button id="btnAdd">+ Add single applicant</button>
+      <button id="btnClear" class="danger">Clear all</button>
+      <button id="btnPredict" class="primary">Predict</button>
+      <button id="btnExport" hidden>&#8595; Download results (CSV)</button>
+    </div>
+    <div id="msg"></div>
+    <div id="acc"></div>
+    <div class="table-wrap">
+      <table id="tbl">
+        <thead><tr id="headRow"></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="note">Recommendation only - final decision by HR panel.</p>
+  </div>
+</main>
+<script src="{{ url_for('static', filename='common.js') }}"></script>
+<script>
+const tbody = document.querySelector("#tbl tbody");
+const msg = document.getElementById("msg");
+const accBox = document.getElementById("acc");
+
+
+let lastResults = null;  // {rows, results} from the last successful prediction
+
+function updateCount() {
+  document.getElementById("count").textContent = tbody.rows.length + (tbody.rows.length === 1 ? " applicant" : " applicants");
+}
+
+function clearResults() {
+  [...tbody.rows].forEach(tr => tr.querySelector(".result").innerHTML = "");
+  accBox.innerHTML = "";
+  lastResults = null;
+  document.getElementById("btnExport").hidden = true;
+}
+
+// Any edit to the table makes earlier results stale.
+tbody.addEventListener("input", () => { if (lastResults) clearResults(); });
+tbody.addEventListener("change", () => { if (lastResults) clearResults(); });
+
+function addRow(data = {}) {
+  const tr = el("tr");
+  tr.appendChild(el("td", {}, [el("input", { type: "text", class: "name", "data-field": "Name",
+    value: data.Name ?? "", placeholder: "Applicant name" })]));
+  featureCells(data).forEach(td => tr.appendChild(td));
+  tr.appendChild(el("td", {}, [makeSelect([["", "Unknown"], [1, "Suitable"], [0, "Not suitable"]], data.Actual ?? "", "Actual")]));
+  tr.appendChild(el("td", { class: "result" }));
+  tr.appendChild(el("td", {}, [el("button", { class: "icon danger", title: "Delete applicant", text: "✕",
+    onclick: () => { tr.remove(); clearResults(); updateCount(); } })]));
+  tbody.appendChild(tr);
+  updateCount();
+  return tr;
+}
+
+document.getElementById("btnSample").onclick = async () => {
+  const n = Number(document.getElementById("sampleN").value);
+  if (!Number.isInteger(n) || n < 1 || n > LIMITS.max_test) {
+    showMsg(msg, "error", `Enter a number of sample applicants between 1 and ${LIMITS.max_test}.`); return;
+  }
+  if (tbody.rows.length && !confirm(`Replace the ${tbody.rows.length} applicant(s) in the table with ${n} generated sample applicants?`)) return;
+  const btn = document.getElementById("btnSample");
+  btn.disabled = true;
+  try {
+    const d = await fetchSamples("test", n);
+    if (!d.ok) { showMsg(msg, "error", d.error); return; }
+    tbody.innerHTML = ""; clearResults();
+    d.rows.forEach(r => addRow(r));
+    showMsg(msg, "info", `Generated ${d.rows.length} sample applicants for the current parameters (made-up demo data; ` +
+      "most have a known Actual outcome so test accuracy can be shown). Edit any value, then click Predict.");
+  } catch (e) {
+    showMsg(msg, "error", "Could not reach the server: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+document.getElementById("btnAdd").onclick = () => {
+  clearResults(); showMsg(msg);
+  const tr = addRow();
+  tr.querySelector("input.name").focus();
+  tr.scrollIntoView({ block: "nearest" });
+};
+document.getElementById("btnClear").onclick = () => { tbody.innerHTML = ""; clearResults(); showMsg(msg); updateCount(); };
+
+setupImport({
+  kind: "test", inputId: "file", buttonId: "btnUpload", msgBox: msg,
+  onRows: rows => {
+    tbody.innerHTML = ""; clearResults();
+    rows.forEach(r => addRow(r));
+    predict(`Loaded ${rows.length} applicant(s) from the file.`);
+  },
+});
+
+document.getElementById("btnExport").onclick = () => {
+  if (!lastResults) return;
+  const out = [["Applicant Name", ...FEATURES.map(f => f.label), "Recommendation",
+    "Probability Suitable (%)", "Confidence (%)", "Actual Outcome", "Matches Actual"]];
+  lastResults.results.forEach((r, i) => {
+    const x = lastResults.rows[i];
+    out.push([r.name, ...FEATURES.map(f => choiceText(f.key, x[f.key])), r.label, r.probability_suitable, r.confidence,
+      r.actual === null ? "" : (r.actual === 1 ? "Suitable" : "Not Suitable"),
+      r.actual === null ? "" : (r.correct ? "Yes" : "No")]);
+  });
+  out.push([], ["Recommendation only - final decision by HR panel."]);
+  const d = new Date();
+  const stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") + String(d.getDate()).padStart(2, "0");
+  downloadCSV(`faculty_predictions_${stamp}.csv`, out);
+};
+
+document.getElementById("btnPredict").onclick = () => predict();
+
+async function predict(prefix = "") {
+  clearResults();
+  if (!tbody.rows.length) { showMsg(msg, "error", "Add at least one applicant first."); return; }
+  const rows = [];
+  let allValid = true;
+  [...tbody.rows].forEach(tr => { const r = readRow(tr); rows.push(r.row); allValid = allValid && r.valid; });
+  if (!allValid) { showMsg(msg, "error", "Please fix the highlighted cells (empty or out of range)."); return; }
+
+  const btn = document.getElementById("btnPredict");
+  btn.disabled = true; btn.textContent = "Predicting...";
+  try {
+    const data = await postJSON("/api/predict", { rows });
+    if (!data.ok) { showMsg(msg, "error", (prefix ? prefix + " " : "") + data.error); return; }
+    const nOk = data.results.filter(r => r.prediction === 1).length;
+    showMsg(msg, "success", (prefix ? prefix + " " : "") +
+      `${data.results.length} predicted: ${nOk} SUITABLE, ${data.results.length - nOk} NOT SUITABLE.`);
+    lastResults = { rows, results: data.results };
+    document.getElementById("btnExport").hidden = false;
+    data.results.forEach((r, i) => {
+      const cell = tbody.rows[i].querySelector(".result");
+      cell.appendChild(el("span", { class: "badge " + (r.prediction === 1 ? "ok" : "bad"), text: r.label }));
+      cell.appendChild(el("div", { class: "legend", text: r.probability_suitable + "% probability suitable" }));
+      if (r.actual !== null) {
+        cell.appendChild(el("div", { class: "legend", text: r.correct ? "✓ matches actual" : "✗ differs from actual" }));
+      }
+    });
+    if (data.test_accuracy !== null) {
+      showMsg(accBox, "info", `Test accuracy: ${data.test_accuracy}% (${data.correct} of ${data.labelled} applicants with a known outcome).`);
+    }
+  } catch (e) {
+    showMsg(msg, "error", "Could not reach the server: " + e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "Predict";
+  }
+}
+
+(async function init() {
+  try {
+    await loadParams();
+  } catch (e) {
+    showMsg(msg, "error", "Could not load the parameters: " + e.message);
+    return;
+  }
+  const head = document.getElementById("headRow");
+  [el("th", { text: "Name" }), ...featureHeaders(), el("th", { text: "Actual (optional)" }),
+   el("th", { text: "Result" }), el("th", { text: "" })].forEach(th => head.appendChild(th));
+  document.getElementById("sampleN").max = LIMITS.max_test;
+  renderWeightPanel(document.getElementById("weightPanel"),
+    "Predictions use the model trained with these weights. If the admin changes them, " +
+    "predictions are blocked until the model is retrained.");
+  updateCount();
+  try {
+    const d = await (await fetch("/api/model")).json();
+    const warn = document.getElementById("modelWarn");
+    if (!d.exists) warn.innerHTML = '<div class="msg error">No trained model yet. <a href="/train">Train the model</a> first.</div>';
+    else if (d.status === "stale") warn.innerHTML = '<div class="msg error">The parameters or weights changed after the model was trained. <a href="/train">Retrain the model</a> before predicting.</div>';
+    else if (d.status === "unreadable") warn.innerHTML = '<div class="msg error">The saved model cannot be read. <a href="/train">Train it again</a>.</div>';
+  } catch (e) { /* status is informational only */ }
+})();
+</script>
+</body>
+</html>
